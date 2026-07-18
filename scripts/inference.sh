@@ -8,5 +8,5 @@ python inference.py \
     --model_ckpt ckpts/model.safetensors \
     --batch_size 8 \
     --num_inference_steps 23 \
-    --data_root  datasets/inference_demo_dataset \
+    --data_root  demo_dataset \
     --latent_norm 1

@@ -25,6 +25,6 @@ Before running inference, download the required checkpoints and datasets from th
 We provide the `inference.py` script to offer a simplest and fastest way for you to run our model.
 
 ```bash
-    tar -xvf demo_dataset.tar --strip-components=7
+    tar -xvf demo_dataset.tar
     bash scripts/inference.sh
 ```
