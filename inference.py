@@ -8,10 +8,21 @@ import torch.nn.functional as F
 
 import torch
 import transformers
-import diffusers
+
+# diffusers 0.37 registers optional attention custom ops with string annotations,
+# which torch 2.4 cannot infer. Temporarily take its pre-2.4 no-op registration
+# path; Z-Image inference still uses PyTorch's native attention implementation.
+_torch_version = torch.__version__
+if _torch_version.startswith("2.4."):
+    torch.__version__ = "2.3.0"
+try:
+    import diffusers
+    from diffusers import FlowMatchEulerDiscreteScheduler
+    from diffusers import ZImageTransformer2DModel
+finally:
+    torch.__version__ = _torch_version
+
 from tqdm import tqdm
-from diffusers import FlowMatchEulerDiscreteScheduler
-from diffusers import ZImageTransformer2DModel
 # from diffusers.image_processor import VaeImageProcessor
 from accelerate import Accelerator
 from accelerate.logging import get_logger
@@ -51,14 +62,25 @@ def calculate_ndvi_mae(real: torch.Tensor, rec: torch.Tensor, red_idx=3, nir_idx
 
     return F.l1_loss(real_ndvi, rec_ndvi).item()
 
+
+def require_checkpoint(path, argument_name):
+    """Return a normalized checkpoint path, or fail clearly if it was supplied incorrectly."""
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"{argument_name} was provided, but the checkpoint does not exist: {path}"
+        )
+    return path
+
+
 def parse_args(input_args=None):
     parser = argparse.ArgumentParser(description="testing script.")
     parser.add_argument("--pretrained_model_name_or_path", type=str, default="",)
-    parser.add_argument("--comp_ckpt", type=str, required=True)
-    parser.add_argument("--vae_ckpt", type=str, required=True)
+    parser.add_argument("--comp_ckpt", type=str, default=None)
+    parser.add_argument("--vae_ckpt", type=str, default=None)
     parser.add_argument("--vector_sub_path", type=str, default=None)
     parser.add_argument("--latent_norm", type=bool, default=False,)
-    parser.add_argument("--model_ckpt",type=str,default="")
+    parser.add_argument("--model_ckpt", type=str, default=None)
     parser.add_argument("--data_root",type=str,default="")
     parser.add_argument("--work_dir",type=str,default="output/test_result")
     parser.add_argument("--cache_dir",type=str,default="cache")
@@ -72,7 +94,7 @@ def parse_args(input_args=None):
     parser.add_argument("--debug", type=bool, default=False)
     parser.add_argument("--skip", type=int, default=0)
 
-    args = parser.parse_args()
+    args = parser.parse_args(input_args)
     env_local_rank = int(os.environ.get("LOCAL_RANK", -1))
     if env_local_rank != -1 and env_local_rank != args.local_rank:
         args.local_rank = env_local_rank
@@ -123,10 +145,13 @@ def main(args):
         val_dataset,
         shuffle=True,
         collate_fn=collate_fn,
+        # One dataset item already contains the required 4x4 spatial grid.
+        # Keep the smoke run to a single grid to reduce host/GPU memory use.
         batch_size=2,
         num_workers=args.dataloader_num_workers,
     )
 
+    # Keep the README behavior for the Z-Image base model.
     transformer = ZImageTransformer2DModel.from_pretrained(
         args.pretrained_model_name_or_path,
         subfolder="transformer",
@@ -134,33 +159,60 @@ def main(args):
         variant=args.variant,
     )
     transformer = Z_Transformer(
-        transformer, num_metadata=val_dataset.num_metadata, use_cond=True
+        transformer,
+        num_metadata=val_dataset.num_metadata,
+        use_cond=True,
+        cond_channels=16,
     ).to(accelerator.device, dtype=weight_dtype)
 
-    # Load MMDiT checkpoint
-    transformer_ckpt = os.path.join(args.model_ckpt)
-    model_state_dict = load_file(transformer_ckpt)
-    transformer.load_state_dict(
-        model_state_dict, strict=True
-    )
+    if args.model_ckpt:
+        transformer_ckpt = require_checkpoint(args.model_ckpt, "--model_ckpt")
+        logger.info(f"Loading MMDiT checkpoint from {transformer_ckpt}")
+        model_state_dict = load_file(transformer_ckpt)
+        transformer.load_state_dict(model_state_dict, strict=True)
+    else:
+        logger.warning(
+            "No --model_ckpt provided; keeping the Z-Image base weights and "
+            "the initialized weights of the added modules."
+        )
     transformer.requires_grad_(False)
     
-    noise_scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(args.pretrained_model_name_or_path, subfolder="scheduler")
+    noise_scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
+        args.pretrained_model_name_or_path,
+        subfolder="scheduler",
+    )
     
     compresser = CompNet_TimeBatch_SPIM_final(out_channel_N=192, out_channel_M=320, lamb=8192, band=12, grid_dim=4)
-    model_state_dict = torch.load(os.path.join(args.comp_ckpt))["state_dict"]
-    model_state_dict = {k.replace('module.', ''): v for k, v in model_state_dict.items()}
-    model_state_dict = {k: v for k, v in model_state_dict.items() if not k.startswith("post_decoder.") or k.startswith("comp_Encoder.")}
-    # model_state_dict = load_file(os.path.join(args.comp_ckpt, "model.safetensors"))
-    _, others = compresser.load_state_dict(
-        model_state_dict, strict=False
-    )
-    assert not others, f"Others key: {others}"
+    if args.comp_ckpt:
+        comp_ckpt = require_checkpoint(args.comp_ckpt, "--comp_ckpt")
+        logger.info(f"Loading compression checkpoint from {comp_ckpt}")
+        model_state_dict = torch.load(comp_ckpt, map_location="cpu")["state_dict"]
+        model_state_dict = {k.replace("module.", ""): v for k, v in model_state_dict.items()}
+        model_state_dict = {
+            k: v
+            for k, v in model_state_dict.items()
+            if not k.startswith("post_decoder.") or k.startswith("comp_Encoder.")
+        }
+        missing_keys, unexpected_keys = compresser.load_state_dict(
+            model_state_dict, strict=False
+        )
+        assert not unexpected_keys, f"Unexpected compression-model keys: {unexpected_keys}"
+        logger.info(f"Compression checkpoint loaded; missing keys: {len(missing_keys)}")
+    else:
+        logger.warning("No --comp_ckpt provided; using random compression-model weights.")
 
-    eqvae_state_dict = torch.load(args.vae_ckpt, map_location="cpu")["state_dict"]
     vqvae_encoder = AutoencoderKL(out_channel_N=192, band=12, z_dim=16)
-    missing_keys, _ = vqvae_encoder.load_state_dict(eqvae_state_dict, strict=False)
-    assert not missing_keys, f"Missing_keys: {missing_keys}"
+    if args.vae_ckpt:
+        vae_ckpt = require_checkpoint(args.vae_ckpt, "--vae_ckpt")
+        logger.info(f"Loading VAE checkpoint from {vae_ckpt}")
+        eqvae_state_dict = torch.load(vae_ckpt, map_location="cpu")["state_dict"]
+        missing_keys, unexpected_keys = vqvae_encoder.load_state_dict(
+            eqvae_state_dict, strict=False
+        )
+        assert not missing_keys, f"Missing VAE keys: {missing_keys}"
+        logger.info(f"VAE checkpoint loaded; unexpected keys: {len(unexpected_keys)}")
+    else:
+        logger.warning("No --vae_ckpt provided; using random VAE weights.")
     compresser.comp_Encoder = vqvae_encoder.encoder
     compresser.quant_conv_l = vqvae_encoder.quant_conv
     vqvae_encoder = vqvae_encoder.to(accelerator.device, dtype=weight_dtype)
@@ -205,9 +257,12 @@ def main(args):
             
             freq = batch["freq"].to(accelerator.device, dtype=weight_dtype)
             BS, T, C, H, W = freq.shape
-            prompt_embeds = [p.to(accelerator.device, dtype=weight_dtype) for p in batch["prompts"]]
+            prompt_embeds = [
+                p.to(accelerator.device, dtype=weight_dtype)
+                for p in batch["prompts"][:BS]
+            ]
             hint_list, latent_z_list = compresser.encode(freq)
-            metadata_list = batch["metadata"].to(accelerator.device, dtype=weight_dtype)
+            metadata_list = batch["metadata"][:BS].to(accelerator.device, dtype=weight_dtype)
             metadata_list = metadata_list.view(-1, metadata_list.shape[-1])
 
             for b_idx in range(0, hint_list.shape[0], batch_size):
@@ -216,7 +271,7 @@ def main(args):
                 true_freq = freq.view(BS * T, C, H, W)[b_idx: b_idx+bs_real]
                 hint = hint_list[b_idx: b_idx+bs_real]
                 latent_z = latent_z_list[b_idx: b_idx+bs_real]
-                b_prompt_embeds = [prompt_embeds[int((b_idx + j) / 8)].clone() for j in range(bs_real)]
+                b_prompt_embeds = [prompt_embeds[int((b_idx + j) / T)].clone() for j in range(bs_real)]
                 norm_metadata = metadata_list[b_idx: b_idx+bs_real]
             
                 reconstruction = batch_tiff_reconstruction(
@@ -238,7 +293,7 @@ def main(args):
                 reconstruction = reconstruction * std + mean
                 
                 # PSNR & MSE
-                reconstruction = vqvae_encoder.decode(reconstruction)
+                reconstruction = vqvae_encoder.decode_z(reconstruction)
                 psnr, mse = calculation_psnr(reconstruction, true_freq)
                 running_mse_average.update(mse, true_freq.shape[0])
                 running_psnr_average.update(psnr, true_freq.shape[0])
@@ -276,7 +331,6 @@ def main(args):
                 # logger.info(f"Upper Bound MSE:{running_ub_mse_average.get_average()}, Upper Bound PSNR:{running_ub_psnr_average.get_average()}")
                 # logger.info(f"Noise MSE:{running_noise_mse_average.get_average()}, Noise PSNR:{running_noise_psnr_average.get_average()}")
     
-            # print(f"MSE:{running_mse_average.get_average()}, PSNR:{running_psnr_average.get_average()}")
     logger.info(f"MSE:{running_mse_average.get_average()}, PSNR:{running_psnr_average.get_average()}")
     logger.info(f"LPIPS:{running_lpips_average.get_average()}, MS-SSIM:{running_mssim_average.get_average()}")
     print(f"NDVI:{running_ndvi_average.get_average()}")

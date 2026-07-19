@@ -2,7 +2,22 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from diffusers.utils.torch_utils import maybe_allow_in_graph
-from diffusers.models.attention_dispatch import dispatch_attention_fn
+
+
+def _native_scaled_dot_product_attention(query, key, value, attn_mask):
+    """Run SDPA with the PyTorch 2.4 API and return [B, S, H, D]."""
+    query, key, value = (
+        tensor.transpose(1, 2) for tensor in (query, key, value)
+    )
+    hidden_states = F.scaled_dot_product_attention(
+        query,
+        key,
+        value,
+        attn_mask=attn_mask,
+        dropout_p=0.0,
+        is_causal=False,
+    )
+    return hidden_states.transpose(1, 2)
 
 # from src.utils.rope import apply_rotary_emb
 
@@ -56,21 +71,11 @@ class Z_SingleAttention(nn.Module):
             elif attn_mask.ndim == 3:
                 attn_mask = attn_mask[:, None, :, :]
 
-        # hidden_states = F.scaled_dot_product_attention(
-        #     query, key, value, dropout_p=0.0, is_causal=False, attn_mask=attn_mask
-        # ).transpose(1, 2).flatten(2, 3)
-    
-        hidden_states = dispatch_attention_fn(
+        hidden_states = _native_scaled_dot_product_attention(
             query,
             key,
             value,
             attn_mask=attn_mask,
-            dropout_p=0.0,
-            is_causal=False,
-            backend=None,
-            parallel_config=None
-            # backend=self._attention_backend,
-            # parallel_config=self._parallel_config,
         ).flatten(2, 3).to(_dtype)
 
         hidden_states = attn.to_out[0](hidden_states)
@@ -130,21 +135,11 @@ class Z_JointAttention(nn.Module):
             elif attn_mask.ndim == 3:
                 attn_mask = attn_mask[:, None, :, :]
 
-        # hidden_states = F.scaled_dot_product_attention(
-        #     query, key, value, dropout_p=0.0, is_causal=False, attn_mask=attn_mask
-        # ).transpose(1, 2).flatten(2, 3)
-
-        hidden_states = dispatch_attention_fn(
+        hidden_states = _native_scaled_dot_product_attention(
             query,
             key,
             value,
             attn_mask=attn_mask,
-            dropout_p=0.0,
-            is_causal=False,
-            backend=None,
-            parallel_config=None
-            # backend=self._attention_backend,
-            # parallel_config=self._parallel_config,
         ).flatten(2, 3).to(_dtype)
     
 

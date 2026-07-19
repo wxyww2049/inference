@@ -31,6 +31,7 @@ class Z_Transformer(
         num_metadata: int = 0,
         in_channels: Optional[int] = None,
         use_cond: bool = False,
+        cond_channels: int = 16,
     ):
         super().__init__()
         if in_channels is None:
@@ -48,7 +49,7 @@ class Z_Transformer(
                     for layer in cond_refiner
                 ]
             )
-            self.cond_embedder = nn.Linear(2 * 2 * 192, z_transformer.dim)
+            self.cond_embedder = nn.Linear(2 * 2 * cond_channels, z_transformer.dim)
             self.cond_pad_token = copy.deepcopy(z_transformer.x_pad_token)
         
         self.noise_refiner = nn.ModuleList(

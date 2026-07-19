@@ -3,3 +3,6 @@ __pycache__/
 *.o
 *.tar
 *.ninja*
+demo_dataset/
+slurm-*.out
+z_image/
