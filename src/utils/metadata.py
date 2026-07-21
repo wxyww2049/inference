@@ -44,7 +44,7 @@ class MetaData:
         lon = metadata["lon"]
         lat = metadata["lat"]
 
-        text_caption = f'A satellite image of {metadata['city']} at a resolution of {round(gsd, 5)}. The longitude, latitude is {lon}, {lat}.'
+        text_caption = f"A satellite image of {metadata['city']} at a resolution of {round(gsd, 5)}. The longitude, latitude is {lon}, {lat}."
         
         return text_caption
     

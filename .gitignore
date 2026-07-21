@@ -2,3 +2,7 @@
 __pycache__/
 *.o
 *.ninja*
+ckpts
+demo_dataset
+*.tar
+z_image

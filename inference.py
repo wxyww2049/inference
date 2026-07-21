@@ -21,13 +21,13 @@ from accelerate.utils import set_seed
 from src.utils.metric import RunningAverage, calculation_psnr
 # from HL_CompNet.model.CompTemNet_v5 import CompNet_TimeBatch
 from HL_CompNet.model.interact import CompNet_TimeBatch_SPIM_final
-from src.datatsets.interact_dataset_v2 import TiffTemporalDataset, collate_fn
+from src.datatsets.interact_dataset import TiffTemporalDataset, collate_fn
 from src.utils.vectorize import load_z_image_text_processer, encode_prompt
-from src.models.z_image.model_v12 import Z_Transformer
+from src.models.z_image.model import Z_Transformer
 from src.utils.freq_infer import batch_tiff_reconstruction
 from src.utils.utils import preserve_requires_grad
 from src.utils.vis import log_reconstruction
-from HL_CompNet.model.AutoEncoder_kl_v2 import AutoencoderKL
+from HL_CompNet.model.AutoEncoder_kl import AutoencoderKL
 
 # os.environ['NCCL_P2P_DISABLE'] = '1'
 # os.environ['NCCL_IB_DISABLE'] = '1'
@@ -238,7 +238,7 @@ def main(args):
                 reconstruction = reconstruction * std + mean
                 
                 # PSNR & MSE
-                reconstruction = vqvae_encoder.decode(reconstruction)
+                reconstruction = vqvae_encoder.decode_z(reconstruction)
                 psnr, mse = calculation_psnr(reconstruction, true_freq)
                 running_mse_average.update(mse, true_freq.shape[0])
                 running_psnr_average.update(psnr, true_freq.shape[0])
