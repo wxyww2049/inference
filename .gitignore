@@ -6,3 +6,4 @@ ckpts
 demo_dataset
 *.tar
 z_image
+ae_inference.log
